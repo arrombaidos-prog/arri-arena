@@ -1,0 +1,15 @@
+{
+  "name": "block-dash-3d",
+  "version": "1.0.0",
+  "description": "Block Dash 3D - servidor multiplayer em tempo real",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
