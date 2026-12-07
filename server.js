@@ -1,140 +1,73 @@
-// Block Dash 3D - servidor multiplayer (HTTP estatico + WebSocket)
-// Uso: npm install && npm start  ->  http://localhost:3000
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
+// Push Fight - servidor: fila (espera 5s), salas por código e retransmissão do estado da partida.
+const http = require('http'), fs = require('fs'), path = require('path');
 const { WebSocketServer } = require('ws');
+const PORT = process.env.PORT || 3000, WAIT = 5000, MAPS = 3, CH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-const PORT = process.env.PORT || 3000;
-const MAX_PLAYERS = 8;
-const LOBBY_MS = 10000;      // tempo de espera da sala ate comecar a partida
-const CLOSE_MARGIN = 1500;   // nao aceita entradas faltando menos que isso
-const MAX_MATCH_MS = 5 * 60 * 1000;
-
-// ---------- HTTP: serve o index.html ----------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.ico': 'image/x-icon' };
-const ROOT = __dirname;
-const server = http.createServer((req, res) => {
-  let p = decodeURIComponent((req.url || '/').split('?')[0]);
-  if (p === '/' || p === '') p = '/index.html';
-  const file = path.normalize(path.join(ROOT, p));
-  if (!file.startsWith(ROOT) || /server\.js$|package(-lock)?\.json$/.test(file)) { res.writeHead(403); return res.end('Forbidden'); }
-  let target = file;
-  if (!fs.existsSync(target) && p === '/index.html') {
-    const alt = path.join(ROOT, 'Index.html');
-    if (fs.existsSync(alt)) target = alt;
-  }
-  fs.readFile(target, (err, data) => {
-    if (err) { res.writeHead(404); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(target)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-    res.end(data);
+const srv = http.createServer((q, r) => {
+  if (q.url === '/health') return r.end('ok');
+  fs.readFile(path.join(__dirname, 'index.html'), (e, d) => {
+    if (e) { r.writeHead(404); return r.end('index.html não encontrado'); }
+    r.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); r.end(d);
   });
 });
+const wss = new WebSocketServer({ server: srv });
+let nid = 1; const rooms = new Map(); let queue = [];
+const send = (p, o) => { if (p.ws.readyState === 1) p.ws.send(JSON.stringify(o)); };
 
-// ---------- Salas ----------
-const rooms = new Set();
-let roomSeq = 1;
+function bcRoom(r) {
+  const ms = r.ms.map(p => ({ id: p.id, sk: p.sk, n: p.n }));
+  for (const p of r.ms) send(p, { t: 'room', code: r.code, me: p.id, host: r.ms[0].id, ms });
+}
+function bcQueue() { for (const p of queue) send(p, { t: 'qn', n: queue.length }); }
+function leaveMatch(p) {
+  const m = p.match; if (!m) return;
+  p.match = null; m.ps = m.ps.filter(o => o !== p);
+  for (const o of m.ps) send(o, { t: 'left', slot: p.slot });
+}
+function leaveRoom(p) {
+  const r = p.room; if (!r) return;
+  p.room = null; r.ms = r.ms.filter(o => o !== p);
+  if (!r.ms.length) rooms.delete(r.code); else bcRoom(r);
+}
+function leaveQueue(p) { if (queue.includes(p)) { queue = queue.filter(o => o !== p); bcQueue(); } }
 
-function send(ws, obj) {
-  if (ws.readyState === 1) ws.send(JSON.stringify(obj));
-}
-function broadcast(room, obj, except) {
-  const s = JSON.stringify(obj);
-  for (const p of room.players) if (p.ws !== except && p.ws.readyState === 1) p.ws.send(s);
-}
-function hostSlot(room) {
-  return room.players.length ? Math.min(...room.players.map(p => p.slot)) : -1;
-}
-function findRoom() {
-  const now = Date.now();
-  for (const r of rooms) {
-    if (r.startAt - now > CLOSE_MARGIN && r.players.length < MAX_PLAYERS) return r;
-  }
-  const r = { id: roomSeq++, seed: (Math.random() * 4294967296) >>> 0, startAt: now + LOBBY_MS, players: [], host: -1, created: now };
-  rooms.add(r);
-  return r;
-}
-function joinRoom(ws, skin) {
-  leaveRoom(ws);
-  const room = findRoom();
-  const used = new Set(room.players.map(p => p.slot));
-  let slot = 0;
-  while (used.has(slot)) slot++;
-  skin = skin === 'box' || skin === 'gold' ? skin : '';
-  const player = { ws, slot, skin };
-  room.players.push(player);
-  ws.player = player;
-  ws.room = room;
-  room.host = hostSlot(room);
-  send(ws, {
-    t: 'room', me: slot, seed: room.seed, startAt: room.startAt, host: room.host,
-    players: room.players.map(p => ({ slot: p.slot, skin: p.skin }))
-  });
-  broadcast(room, { t: 'pj', slot, skin }, ws);
-}
-function leaveRoom(ws) {
-  const room = ws.room, player = ws.player;
-  ws.room = null; ws.player = null;
-  if (!room || !player) return;
-  room.players = room.players.filter(p => p !== player);
-  if (!room.players.length) { rooms.delete(room); return; }
-  broadcast(room, { t: 'l', id: player.slot });
-  const h = hostSlot(room);
-  if (h !== room.host) { room.host = h; broadcast(room, { t: 'host', id: h }); }
+// Cria a partida: jogadores reais nos primeiros slots, o restante vira bot (nunca passa de 8).
+function makeMatch(list, room) {
+  list = list.slice(0, 8);
+  for (const p of list) { leaveMatch(p); leaveQueue(p); }
+  const map = Math.random() * MAPS | 0, m = { ps: list.slice() };
+  const r = list.map((p, i) => ({ sk: p.sk, bot: 0, n: p.n || (room && p === room.ms[0] ? 'LÍDER' : 'J' + (i + 1)) }));
+  while (r.length < 8) r.push({ sk: 2, bot: 1, n: null });
+  list.forEach((p, i) => { p.match = m; p.slot = i; send(p, { t: 'go', slot: i, m: map, r }); });
 }
 
-// ---------- WebSocket ----------
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+// Fila: começa quando o jogador mais antigo esperou 5s, ou na hora se houver 8 reais.
+setInterval(() => {
+  if (!queue.length) return;
+  if (queue.length >= 8 || Date.now() - queue[0].qt >= WAIT) { const l = queue.splice(0, 8); makeMatch(l, null); bcQueue(); }
+}, 200);
 
 wss.on('connection', ws => {
-  ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  const p = { ws, id: nid++, n: '', sk: 2, room: null, match: null, slot: -1, qt: 0 };
   ws.on('message', raw => {
-    let m;
-    try { m = JSON.parse(raw); } catch (_) { return; }
-    if (!m || typeof m.t !== 'string') return;
-    ws.isAlive = true;
-
-    if (m.t === 'ping') return send(ws, { t: 'pong', c: m.c, s: Date.now() });
-    if (m.t === 'join') return joinRoom(ws, m.skin);
-    if (m.t === 'leave') return leaveRoom(ws);
-
-    const room = ws.room, me = ws.player;
-    if (!room || !me) return;
-
-    switch (m.t) {
-      case 's': // estado do jogador -> demais
-        m.id = me.slot;
-        broadcast(room, m, ws);
-        break;
-      case 'b': // estado dos bots (apenas o host)
-        if (me.slot === room.host) broadcast(room, m, ws);
-        break;
-      case 'p': // soco (proprio ou de bot controlado pelo host)
-        if (m.id !== undefined && me.slot !== room.host && m.id !== me.slot) return;
-        m.id = m.id !== undefined ? m.id : me.slot;
-        broadcast(room, m, ws);
-        break;
-      case 'h': // dano/empurrao
-      case 'd': // morte
-        if (typeof m.id !== 'number') return;
-        broadcast(room, m, ws);
-        break;
+    let d; try { d = JSON.parse(raw); } catch (_) { return; }
+    if (d.sk != null && Number.isInteger(d.sk) && d.sk >= 0 && d.sk < 64) p.sk = d.sk;
+    if (typeof d.n === 'string') { const n = d.n.replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 12); if (n !== p.n) { p.n = n; if (p.room) bcRoom(p.room); } }
+    switch (d.t) {
+      case 'q': leaveMatch(p); leaveQueue(p); p.qt = Date.now(); queue.push(p); bcQueue(); break;
+      case 'cr': { leaveRoom(p); let c; do c = Array.from({ length: 5 }, () => CH[Math.random() * CH.length | 0]).join(''); while (rooms.has(c));
+        const r = { code: c, ms: [p] }; rooms.set(c, r); p.room = r; bcRoom(r); break; }
+      case 'jn': { const r = rooms.get(String(d.code || '').toUpperCase());
+        if (!r) return send(p, { t: 'nf' }); if (r.ms.length >= 8) return send(p, { t: 'full' });
+        leaveRoom(p); r.ms.push(p); p.room = r; bcRoom(r); break; }
+      case 'sk': if (p.room) bcRoom(p.room); break;
+      case 'lv': leaveRoom(p); send(p, { t: 'rx' }); break;
+      case 'st': { const r = p.room; if (r && r.ms[0] === p) makeMatch(r.ms, r); break; }
+      case 'x': leaveMatch(p); break;
+      case 's': case 'h': if (p.match) for (const o of p.match.ps) if (o !== p) o.ws.readyState === 1 && o.ws.send(raw.toString()); break;
     }
   });
-  ws.on('close', () => leaveRoom(ws));
+  ws.on('close', () => { leaveQueue(p); leaveMatch(p); leaveRoom(p); });
   ws.on('error', () => {});
 });
-
-// derruba conexoes mortas e limpa salas antigas
-setInterval(() => {
-  wss.clients.forEach(ws => {
-    if (!ws.isAlive) return ws.terminate();
-    ws.isAlive = false;
-    try { ws.ping(); } catch (_) {}
-  });
-  const now = Date.now();
-  for (const r of rooms) if (now - r.startAt > MAX_MATCH_MS && !r.players.length) rooms.delete(r);
-}, 15000);
-
-server.listen(PORT, () => console.log('Block Dash 3D rodando em http://localhost:' + PORT));
+srv.listen(PORT, () => console.log('Push Fight rodando na porta ' + PORT));

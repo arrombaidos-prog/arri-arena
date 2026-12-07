@@ -1,15 +1,9 @@
 {
-  "name": "block-dash-3d",
+  "name": "push-fight-server",
   "version": "1.0.0",
-  "description": "Block Dash 3D - servidor multiplayer em tempo real",
+  "description": "Servidor de matchmaking e salas do Push Fight",
   "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "engines": {
-    "node": ">=16"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  }
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "ws": "^8.18.0" },
+  "engines": { "node": ">=18" }
 }
